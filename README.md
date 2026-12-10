@@ -7,6 +7,7 @@
 [![Execution Latency](https://img.shields.io/badge/Execution_Latency-%3C_150ms_Offline-amber)](benchmark/manifest.json)
 [![Live Platform](https://img.shields.io/badge/Live_Platform-parry.scopeledger.net-00e599)](https://parry.scopeledger.net)
 [![ChatGPT MCP Plugin](https://img.shields.io/badge/ChatGPT_Plugin-Approved_MCP-10a37f)](https://parry.scopeledger.net/mcp)
+[![AI-Ops1/Parry MCP server](https://glama.ai/mcp/servers/AI-Ops1/Parry/badges/score.svg)](https://glama.ai/mcp/servers/AI-Ops1/Parry)
 
 > **Zero style nitpicks. Zero token spend. 100% BYOK.**
 > Parry is a deterministic hybrid AST gatekeeper built to deflect hallucinated packages, training-cutoff API drift, structural AI slop, and subtle logic traps in AI-generated code before it reaches production.
