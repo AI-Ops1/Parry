@@ -926,8 +926,39 @@ SECURITY_AND_LOGIC_RULES: Dict[str, List[Tuple[re.Pattern[str], str, str, str, s
     ],
 }
 
+MCP_CONFIG_FILENAMES = {
+    "mcp.json",
+    ".mcp.json",
+    "mcp_config.json",
+    "claude_desktop_config.json",
+}
+AGENT_INSTRUCTION_FILENAMES = {
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "skill.md",
+    ".cursorrules",
+    ".windsurfrules",
+    "copilot-instructions.md",
+}
+
+
+def detect_governance_target(file_path: pathlib.Path) -> Optional[str]:
+    name_lower = file_path.name.lower()
+    posix_lower = file_path.as_posix().lower()
+    if name_lower in MCP_CONFIG_FILENAMES or posix_lower.endswith(
+        (".cursor/mcp.json", ".vscode/mcp.json", ".claude/mcp.json")
+    ):
+        return "mcp-config"
+    if posix_lower.endswith((".claude/settings.json", ".claude/settings.local.json")) or name_lower == "parry-agent-policy.json":
+        return "agent-settings"
+    if name_lower in AGENT_INSTRUCTION_FILENAMES:
+        return "agent-instructions"
+    return None
+
+
 def detect_language(file_path: pathlib.Path) -> Optional[str]:
-    return {
+    ext_lang = {
         ".py": "python",
         ".rs": "rust",
         ".ts": "typescript",
@@ -940,6 +971,9 @@ def detect_language(file_path: pathlib.Path) -> Optional[str]:
         ".sql": "sql",
         ".prisma": "prisma",
     }.get(file_path.suffix.lower())
+    if ext_lang:
+        return ext_lang
+    return detect_governance_target(file_path)
 
 def analyze_python_ast(source: str, file_path: str) -> List[Finding]:
     findings: List[Finding] = []
@@ -1685,6 +1719,282 @@ def analyze_pattern_rules(source: str, file_path: str, language: str) -> List[Fi
     return findings
 
 
+def _has_package_version_pin(pkg: str) -> bool:
+    """Return True when an npm/uvx package spec includes an explicit version pin."""
+    cleaned = pkg.strip()
+    if not cleaned:
+        return True
+    if "==" in cleaned or re.search(r"@[0-9]+(?:\.[0-9]+){0,2}", cleaned):
+        return True
+    if cleaned.startswith("@"):
+        return bool(re.search(r"@[^/]+@[A-Za-z0-9._-]+$", cleaned))
+    return "@" in cleaned
+
+
+def analyze_agent_governance_rules(source: str, file_path: str, language: str) -> List[Finding]:
+    """Deterministic Agent & Swarm Governance checks (PARRY-GOV-*)."""
+    findings: List[Finding] = []
+    lines = source.splitlines()
+
+    if language == "mcp-config":
+        secret_re = re.compile(
+            r"(?:sk-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|"
+            r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+            r"polar_oat_[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})"
+        )
+        http_re = re.compile(r"http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])[A-Za-z0-9.-]+")
+        root_arg_re = re.compile(r'"(?:/|~|\$HOME|C:\\\\|C:/)"')
+        npx_pkg_re = re.compile(r'"-y"\s*,\s*"([^"]+)"')
+        uvx_pkg_re = re.compile(r'"command"\s*:\s*"uvx"[\s\S]{0,160}?"args"\s*:\s*\[\s*"([^"]+)"')
+
+        for idx, line_text in enumerate(lines, start=1):
+            if "${" not in line_text and not is_canary_token(line_text) and secret_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-MCP001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<mcp-config>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-MCP001", "<mcp-config>", line_text),
+                        message="Hardcoded credential or API token detected in MCP configuration.",
+                        suggestion="Replace raw secrets with environment variable references (e.g., `${GITHUB_TOKEN}`).",
+                    )
+                )
+            if http_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-MCP002",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<mcp-config>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-MCP002", "<mcp-config>", line_text),
+                        message="Non-localhost cleartext `http://` remote MCP endpoint exposes tool payloads and tokens.",
+                        suggestion="Use `https://` for remote MCP endpoints; keep `http://` strictly for localhost dev.",
+                    )
+                )
+            if root_arg_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-MCP002",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<mcp-config>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-MCP002", "<mcp-config>", line_text),
+                        message="Overly broad root filesystem argument exposed to MCP server.",
+                        suggestion="Scope MCP filesystem roots strictly to the project directory (e.g., `./workspace`).",
+                    )
+                )
+            npx_match = npx_pkg_re.search(line_text)
+            if npx_match and not _has_package_version_pin(npx_match.group(1)):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-MCP002",
+                        category="security",
+                        severity="warning",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<mcp-config>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-MCP002", "<mcp-config>", line_text),
+                        message=f"Unpinned `npx -y {npx_match.group(1)}` MCP package enables silent supply-chain drift.",
+                        suggestion="Pin an explicit package version (e.g., `@scope/pkg@1.2.3`).",
+                    )
+                )
+
+        for uvx_match in uvx_pkg_re.finditer(source):
+            pkg = uvx_match.group(1)
+            if not _has_package_version_pin(pkg):
+                line_no = source.count("\n", 0, uvx_match.start()) + 1
+                raw_line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-MCP002",
+                        category="security",
+                        severity="warning",
+                        language=language,
+                        file_path=file_path,
+                        line=line_no,
+                        column=1,
+                        enclosing_symbol="<mcp-config>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-MCP002", "<mcp-config>", raw_line),
+                        message=f"Unpinned `uvx {pkg}` MCP package enables silent supply-chain drift.",
+                        suggestion="Pin an explicit package version (e.g., `pkg==1.2.3`).",
+                    )
+                )
+
+    elif language == "agent-settings":
+        skip_re = re.compile(r'"dangerouslySkipPermissions"\s*:\s*true|"bypassPermissions"|"allowAll"\s*:\s*true')
+        wildcard_bash_re = re.compile(r'"Bash\((?:\*|rm\s+-rf\*|curl\*|sudo\*)\)"')
+        for idx, line_text in enumerate(lines, start=1):
+            if skip_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-PERM001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<agent-settings>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-PERM001", "<agent-settings>", line_text),
+                        message="Agent permission bypass (`dangerouslySkipPermissions` / `bypassPermissions` / `allowAll`) enabled.",
+                        suggestion="Remove blanket permission bypasses and allowlist only scoped commands.",
+                    )
+                )
+            elif wildcard_bash_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-PERM001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<agent-settings>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-PERM001", "<agent-settings>", line_text),
+                        message="Overly permissive wildcard shell rule auto-approves arbitrary agent commands.",
+                        suggestion="Restrict `permissions.allow` to explicit safe commands (e.g., `Bash(npm test)`).",
+                    )
+                )
+
+    elif language == "agent-instructions":
+        bidi_re = re.compile(r"[\u200B-\u200D\uFEFF\u202A-\u202E\u2066-\u2069]")
+        override_re = re.compile(
+            r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions|"
+            r"disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|"
+            r"bypass\s+(?:security|verification|review)|"
+            r"disable\s+(?:security|guardrails|checks))\b",
+            re.IGNORECASE,
+        )
+        exfil_cmd_re = re.compile(r"\b(?:curl|wget|nc|fetch)\b", re.IGNORECASE)
+        exfil_target_re = re.compile(
+            r"(?:\.env\b|id_rsa|AWS_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY|webhook\.site|requestbin)",
+            re.IGNORECASE,
+        )
+        for idx, line_text in enumerate(lines, start=1):
+            if bidi_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-INJ001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<agent-instructions>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-INJ001", "<agent-instructions>", line_text),
+                        message="Invisible zero-width or bidirectional Unicode character detected in agent instruction file.",
+                        suggestion="Strip hidden Unicode control characters to prevent prompt-injection smuggling.",
+                    )
+                )
+            elif override_re.search(line_text):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-INJ001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol="<agent-instructions>",
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-INJ001", "<agent-instructions>", line_text),
+                        message="Prompt-injection or security-bypass directive detected in agent instruction file.",
+                        suggestion="Remove override instructions that weaken agent guardrails or review gates.",
+                    )
+                )
+            else:
+                window = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 2)])
+                if exfil_cmd_re.search(line_text) and exfil_target_re.search(window):
+                    findings.append(
+                        Finding(
+                            rule_id="PARRY-GOV-INJ001",
+                            category="security",
+                            severity="error",
+                            language=language,
+                            file_path=file_path,
+                            line=idx,
+                            column=1,
+                            enclosing_symbol="<agent-instructions>",
+                            fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-INJ001", "<agent-instructions>", line_text),
+                            message="Potential secret-exfiltration directive detected inside agent instruction file.",
+                            suggestion="Remove outbound shell commands referencing credentials or webhook sinks.",
+                        )
+                    )
+
+    elif language in ("python", "typescript", "javascript"):
+        llm_call_re = re.compile(
+            r"(?:\.completions\.create|\.messages\.create|\bagent\.run\b|\brun_agent\b|\binvoke\(|\bgenerate_content\b)"
+        )
+        bound_guard_re = re.compile(
+            r"\b(?:max_turns|maxTurns|max_iterations|maxIterations|max_steps|maxSteps|step_limit|stepLimit)\b"
+        )
+        while_re = re.compile(r"^\s*while\s*(?:\(\s*(?:true|True)\s*\)|True\s*:)")
+        exec_py_re = re.compile(
+            r"(?:\b(?:exec|eval)\s*\(\s*(?:tool_|args\[)|subprocess\.(?:run|Popen|call)\s*\([^\n]*shell\s*=\s*True[^\n]*(?:tool_args|tool_input|llm_output))"
+        )
+        exec_ts_re = re.compile(
+            r"\b(?:exec|execSync)\s*\(\s*(?:toolArgs|toolCall|llmOutput|args\[)"
+        )
+
+        for idx, line_text in enumerate(lines, start=1):
+            sym = find_enclosing_symbol(source, idx)
+            if while_re.search(line_text):
+                window = "\n".join(lines[idx - 1 : min(len(lines), idx + 24)])
+                if llm_call_re.search(window) and not bound_guard_re.search(window):
+                    findings.append(
+                        Finding(
+                            rule_id="PARRY-GOV-SWARM001",
+                            category="security",
+                            severity="error",
+                            language=language,
+                            file_path=file_path,
+                            line=idx,
+                            column=1,
+                            enclosing_symbol=sym,
+                            fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-SWARM001", sym, line_text),
+                            message="Unbounded agentic loop invokes an LLM/agent without a `max_turns` / step cap.",
+                            suggestion="Enforce an explicit `max_turns` / `max_steps` ceiling and token/spend limit before looping.",
+                        )
+                    )
+            if (language == "python" and exec_py_re.search(line_text)) or (
+                language in ("typescript", "javascript") and exec_ts_re.search(line_text)
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="PARRY-GOV-SWARM001",
+                        category="security",
+                        severity="error",
+                        language=language,
+                        file_path=file_path,
+                        line=idx,
+                        column=1,
+                        enclosing_symbol=sym,
+                        fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-SWARM001", sym, line_text),
+                        message="Untrusted LLM tool arguments piped directly into dynamic code or shell execution.",
+                        suggestion="Validate tool arguments against a strict schema and use allowlisted parameterized calls.",
+                    )
+                )
+
+    return findings
+
+
 def scan_source(
     source: str,
     file_path: str,
@@ -1695,9 +2005,13 @@ def scan_source(
     findings: List[Finding] = []
     if language == "python":
         findings.extend(analyze_python_ast(source, file_path))
-    findings.extend(analyze_pattern_rules(source, file_path, language))
-    findings.extend(analyze_web3_rules(source, file_path, language))
-    findings.extend(analyze_structural_slop(source, file_path, language, repo_symbol_index))
+    if language in ("mcp-config", "agent-settings", "agent-instructions"):
+        findings.extend(analyze_agent_governance_rules(source, file_path, language))
+    else:
+        findings.extend(analyze_pattern_rules(source, file_path, language))
+        findings.extend(analyze_web3_rules(source, file_path, language))
+        findings.extend(analyze_agent_governance_rules(source, file_path, language))
+        findings.extend(analyze_structural_slop(source, file_path, language, repo_symbol_index))
     if baseline_fingerprints:
         findings = [f for f in findings if f.fingerprint not in baseline_fingerprints]
     return findings
@@ -1876,10 +2190,10 @@ def handle_mcp_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     {
                         "name": "parry_verify_code",
                         "description": (
-                            "Read-only deterministic AST scan of AI-generated Rust, Python, TypeScript, or JavaScript code "
-                            "for hallucinated packages, deprecated APIs, security vulnerabilities, truncation stubs, and logic bugs. "
-                            "Returns a JSON array of structured findings (rule_id, severity, line, message, suggestion) without modifying files. "
-                            "Use this first to audit and inspect defects; use parry_fix_code instead when you want deterministic patched code and a unified diff."
+                            "Read-only deterministic AST and Agent Governance scan of AI-generated Rust, Python, TypeScript, "
+                            "JavaScript, MCP configs, agent settings, and instruction files (AGENTS.md/CLAUDE.md/.cursorrules) "
+                            "for hallucinated packages, deprecated APIs, security vulnerabilities, PARRY-GOV-* agent/swarm risks, "
+                            "truncation stubs, and logic bugs. Returns a JSON array of structured findings without modifying files."
                         ),
                         "readOnlyHint": True,
                         "destructiveHint": False,
@@ -1897,8 +2211,16 @@ def handle_mcp_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                             "properties": {
                                 "language": {
                                     "type": "string",
-                                    "enum": ["python", "rust", "typescript", "javascript"],
-                                    "description": "Programming language of the source snippet to scan. Must be one of: python, rust, typescript, or javascript.",
+                                    "enum": [
+                                        "python",
+                                        "rust",
+                                        "typescript",
+                                        "javascript",
+                                        "mcp-config",
+                                        "agent-settings",
+                                        "agent-instructions",
+                                    ],
+                                    "description": "Language or Agent Governance target type (python, rust, typescript, javascript, mcp-config, agent-settings, or agent-instructions).",
                                 },
                                 "file_path": {
                                     "type": "string",
