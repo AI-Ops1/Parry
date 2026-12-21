@@ -553,13 +553,6 @@ SECURITY_AND_LOGIC_RULES: Dict[str, List[Tuple[re.Pattern[str], str, str, str, s
             "Use parameterized queries: `cursor.execute('SELECT * FROM t WHERE code = ?', (code,))`.",
         ),
         (
-            re.compile(r"subprocess\.(?:run|Popen|call)\s*\([^)]*shell\s*=\s*True"),
-            "PARRY-SEC-PY002",
-            "security",
-            "Command Injection vector: `subprocess` called with `shell=True`.",
-            "Pass argument list `['cmd', arg]` with `shell=False`.",
-        ),
-        (
             re.compile(r"verify\s*=\s*False"),
             "PARRY-SEC-PY003",
             "security",
@@ -975,6 +968,52 @@ def detect_language(file_path: pathlib.Path) -> Optional[str]:
         return ext_lang
     return detect_governance_target(file_path)
 
+def _python_shell_call(node: ast.Call) -> bool:
+    return (isinstance(node.func, ast.Attribute) and node.func.attr in {"run", "Popen", "call"}
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
+            and any(k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value is True
+                    for k in node.keywords))
+
+
+def _swarm_python_risk(node: ast.AST) -> Optional[Tuple[str, str]]:
+    """Check executable syntax only. Examples inside comments and strings are inert."""
+    if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True:
+        bounds = {"max_turns", "maxTurns", "max_iterations", "maxIterations", "max_steps", "maxSteps", "step_limit", "stepLimit"}
+        uses_agent = False
+        for part in ast.walk(node):
+            if ((isinstance(part, ast.Name) and part.id in bounds)
+                    or (isinstance(part, ast.Attribute) and part.attr in bounds)
+                    or (isinstance(part, ast.keyword) and part.arg in bounds)):
+                return None
+            if isinstance(part, ast.Call):
+                target = ast.unparse(part.func).split(".")
+                if target[-1] in {"run_agent", "invoke", "generate_content"} or tuple(target[-2:]) in {
+                    ("completions", "create"), ("messages", "create"), ("agent", "run")
+                }:
+                    uses_agent = True
+        if uses_agent:
+            return ("Unbounded agentic loop invokes an LLM/agent without a `max_turns` / step cap.",
+                    "Enforce an explicit `max_turns` / `max_steps` ceiling and token/spend limit before looping.")
+    elif isinstance(node, ast.Call):
+        name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
+        if name in ("exec", "eval") and node.args:
+            arg = node.args[0]
+            unsafe = any(
+                (isinstance(n, ast.Name) and n.id.startswith("tool_")) or
+                (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == "args")
+                for n in ast.walk(arg)
+            )
+        elif _python_shell_call(node):
+            unsafe = any(isinstance(n, ast.Name) and n.id in {"tool_args", "tool_input", "llm_output"}
+                         for n in ast.walk(node))
+        else:
+            return None
+        if unsafe:
+            return ("Untrusted LLM tool arguments piped directly into dynamic code or shell execution.",
+                    "Validate tool arguments against a strict schema and use allowlisted parameterized calls.")
+    return None
+
+
 def analyze_python_ast(source: str, file_path: str) -> List[Finding]:
     findings: List[Finding] = []
     lines = source.splitlines()
@@ -1001,6 +1040,37 @@ def analyze_python_ast(source: str, file_path: str) -> List[Finding]:
         return findings
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _python_shell_call(node):
+            raw_line = lines[node.lineno - 1]
+            sym = find_enclosing_symbol(source, node.lineno)
+            decoy = is_canary_token(raw_line)
+            rule = "PARRY-SEC-CANARY" if decoy else "PARRY-SEC-PY002"
+            prompt, replacement = compute_remediation(rule, raw_line, "python")
+            findings.append(Finding(
+                rule_id=rule, category="security", severity="warning" if decoy else "error",
+                language="python", file_path=file_path, line=node.lineno, column=node.col_offset + 1,
+                enclosing_symbol=sym, fingerprint=compute_ast_fingerprint(file_path, rule, sym, raw_line),
+                message="Canary token decoy detected in source: intentional intrusion tripwire." if decoy
+                        else "Command Injection vector: `subprocess` called with `shell=True`.",
+                suggestion="Preserve decoy token to detect unauthorized cloning or repository breaches." if decoy
+                           else "Pass argument list `['cmd', arg]` with `shell=False`.",
+                prompt_injection_patch=prompt,
+                suggested_replacement=replacement if node.lineno == node.end_lineno else None,
+            ))
+
+        if isinstance(node, (ast.While, ast.Call)):
+            risk = _swarm_python_risk(node)
+            if risk:
+                sym = find_enclosing_symbol(source, node.lineno)
+                raw_line = lines[node.lineno - 1]
+                findings.append(Finding(
+                    rule_id="PARRY-GOV-SWARM001", category="security", severity="error",
+                    language="python", file_path=file_path, line=node.lineno, column=node.col_offset + 1,
+                    enclosing_symbol=sym,
+                    fingerprint=compute_ast_fingerprint(file_path, "PARRY-GOV-SWARM001", sym, raw_line),
+                    message=risk[0], suggestion=risk[1],
+                ))
+
         if isinstance(node, ast.For):
             if isinstance(node.iter, ast.Name):
                 iter_var = node.iter.id
@@ -1733,6 +1803,8 @@ def _has_package_version_pin(pkg: str) -> bool:
 
 def analyze_agent_governance_rules(source: str, file_path: str, language: str) -> List[Finding]:
     """Deterministic Agent & Swarm Governance checks (PARRY-GOV-*)."""
+    if language == "python":
+        return [f for f in analyze_python_ast(source, file_path) if f.rule_id.startswith("PARRY-GOV-")]
     findings: List[Finding] = []
     lines = source.splitlines()
 
@@ -1938,7 +2010,7 @@ def analyze_agent_governance_rules(source: str, file_path: str, language: str) -
                         )
                     )
 
-    elif language in ("python", "typescript", "javascript"):
+    elif language in ("typescript", "javascript"):
         llm_call_re = re.compile(
             r"(?:\.completions\.create|\.messages\.create|\bagent\.run\b|\brun_agent\b|\binvoke\(|\bgenerate_content\b)"
         )
@@ -1946,9 +2018,6 @@ def analyze_agent_governance_rules(source: str, file_path: str, language: str) -
             r"\b(?:max_turns|maxTurns|max_iterations|maxIterations|max_steps|maxSteps|step_limit|stepLimit)\b"
         )
         while_re = re.compile(r"^\s*while\s*(?:\(\s*(?:true|True)\s*\)|True\s*:)")
-        exec_py_re = re.compile(
-            r"(?:\b(?:exec|eval)\s*\(\s*(?:tool_|args\[)|subprocess\.(?:run|Popen|call)\s*\([^\n]*shell\s*=\s*True[^\n]*(?:tool_args|tool_input|llm_output))"
-        )
         exec_ts_re = re.compile(
             r"\b(?:exec|execSync)\s*\(\s*(?:toolArgs|toolCall|llmOutput|args\[)"
         )
@@ -1973,9 +2042,7 @@ def analyze_agent_governance_rules(source: str, file_path: str, language: str) -
                             suggestion="Enforce an explicit `max_turns` / `max_steps` ceiling and token/spend limit before looping.",
                         )
                     )
-            if (language == "python" and exec_py_re.search(line_text)) or (
-                language in ("typescript", "javascript") and exec_ts_re.search(line_text)
-            ):
+            if exec_ts_re.search(line_text):
                 findings.append(
                     Finding(
                         rule_id="PARRY-GOV-SWARM001",
@@ -2010,7 +2077,8 @@ def scan_source(
     else:
         findings.extend(analyze_pattern_rules(source, file_path, language))
         findings.extend(analyze_web3_rules(source, file_path, language))
-        findings.extend(analyze_agent_governance_rules(source, file_path, language))
+        if language != "python":  # Python governance already ran during the syntax walk.
+            findings.extend(analyze_agent_governance_rules(source, file_path, language))
         findings.extend(analyze_structural_slop(source, file_path, language, repo_symbol_index))
     if baseline_fingerprints:
         findings = [f for f in findings if f.fingerprint not in baseline_fingerprints]

@@ -153,6 +153,40 @@ export function runTool(toolArgs: string) {
         ts_findings = parry.scan_source(dirty_ts, "agent.ts", "typescript")
         self.assertTrue(any(f.rule_id == "PARRY-GOV-SWARM001" for f in ts_findings))
 
+    def test_swarm001_python_examples_are_data_until_scanned_as_source(self):
+        example = '''while True:
+    agent.run()
+    exec(tool_args)
+'''
+        wrapper = 'sample = """' + example + '"""\n# eval(tool_input)\n'
+
+        def hits(source):
+            return [finding.line for finding in parry.scan_source(source, "example.py", "python")
+                    if finding.rule_id == "PARRY-GOV-SWARM001"]
+
+        self.assertEqual(hits(wrapper), [])
+        self.assertEqual(sorted(hits(example)), [1, 3])
+        self.assertEqual(hits('print("exec(tool_args)")  # eval(tool_input)'), [])
+        self.assertEqual(hits('label = "documentation"; exec(tool_args)'), [1])
+        self.assertEqual(hits('value = f"{eval(tool_input)}"'), [1])
+        self.assertEqual(hits("exec(\n    tool_args\n)"), [1])
+        self.assertEqual(hits("subprocess.run(\n    tool_args,\n    shell=True,\n)"), [1])
+        self.assertEqual(hits("subprocess.run(tool_args, shell=False)"), [])
+        self.assertEqual(hits('eval(args["command"])'), [1])
+        self.assertEqual(hits("exec(tool_args['code'])"), [1])
+        self.assertEqual(hits('while True:\n    agent.run()  # max_steps'), [1])
+        self.assertEqual(hits('while True:\n    print("agent.run()")'), [])
+
+    def test_python_shell_rule_distinguishes_fixtures_from_real_calls(self):
+        sample = "subprocess.run(tool_args, shell=True)"
+        for source in (repr(sample), "# " + sample, "subprocess.run(tool_args, shell=False)"):
+            self.assertFalse(any(f.rule_id in {"PARRY-GOV-SWARM001", "PARRY-SEC-PY002"}
+                                 for f in parry.scan_source(source, "example.py", "python")))
+        code = 'note = "sample"\n' + sample
+        hits = {(f.rule_id, f.line) for f in parry.scan_source(code, "example.py", "python")}
+        self.assertIn(("PARRY-SEC-PY002", 2), hits)
+        self.assertIn(("PARRY-GOV-SWARM001", 2), hits)
+
     def test_governance_file_detection_and_repo_self_cleanliness(self):
         self.assertEqual(parry.detect_language(pathlib.Path(".mcp.json")), "mcp-config")
         self.assertEqual(parry.detect_language(pathlib.Path(".cursor/mcp.json")), "mcp-config")
