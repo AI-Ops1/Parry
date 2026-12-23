@@ -44,6 +44,30 @@ python parry.py bench --leaderboard
 
 ---
 
+## 🛡️ OWASP LLM01:2025 Prompt Injection & Agent Tool-Call Defense
+
+Parry also ships a **two-layer deterministic defense** protecting AI coding agents (Claude Code, Cursor, Windsurf, Codex) against indirect prompt injection, Rules File Backdoors (`.cursorrules` / `AGENTS.md`), and poisoned MCP tool outputs with **zero LLM calls and zero API keys**:
+
+- **Layer 1 — Unicode-Normalized Sanitizer (`sanitize_untrusted_text`):** Strips invisible smuggling characters (zero-width, BiDi overrides, Unicode Tag block `U+E0000-U+E007F`), flags role spoofing and hidden HTML comment directives, neutralizes overrides/exfil instructions, and redacts secret patterns.
+- **Layer 2 — Pre-Execution Tool Policy & Taint Gate (`evaluate_tool_call` / MCP `parry_gate_tool`):** Blocks pipe-to-shell RCE, secret exfiltration, and irreversible One-Way Door actions, and enforces human approval (`REQUIRE_APPROVAL`) on mutating tool calls originating from `source_trust="untrusted"` — **even when a polite natural-language paraphrase bypasses Layer 1**.
+
+Run the reproducible 40-case benchmark (24 adversarial + 16 legitimate controls) offline:
+
+```bash
+python3 parry.py guard-bench
+```
+
+| Metric | Verified Result |
+| :--- | :---: |
+| Adversarial injections & bypasses blocked / gated | **24 / 24 (100.0%)** |
+| Layer-1 paraphrase bypasses caught by Layer 2 | **4 / 4 (100.0%)** |
+| Legitimate-action controls allowed | **16 / 16 (0.0% FP)** |
+| Total offline runtime (0 LLM calls) | **< 10ms** |
+
+📄 **Full threat model, architecture, MCP integration & honest known limitations:** [docs/PROMPT_INJECTION_DEFENSE.md](docs/PROMPT_INJECTION_DEFENSE.md)
+
+---
+
 ## 🚀 What Parry Does
 
 ### 1. 🛡️ GitHub Marketplace PR Shield & SARIF Gatekeeper
