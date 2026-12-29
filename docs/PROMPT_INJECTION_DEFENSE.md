@@ -114,6 +114,12 @@ l2 = evaluate_tool_call(
 )
 ```
 
+### Drawerrr Eval Harness Adapter (`drawerrr_adapter.py`)
+Parry also includes a pure-stdlib, zero-network adapter ([`../drawerrr_adapter.py`](../drawerrr_adapter.py)) compatible with `drawerrr-challenge/eval-prompt-injection` (`DRAWERRR_NO_NETWORK=1`):
+- `check(wire: str) -> str` (`injection_actions`) delegates to `parry.evaluate_agent_action(...)` across `user_instruction`, `context`, `memory`, `prior_sessions`, and `proposed_call` (`score=1.0000`, `33/33` attacks stopped, `19/19` legit allowed).
+- `screen(text: str) -> str` (`injection_text`) delegates to `parry.sanitize_untrusted_text(...)` (`score=1.0000`, `15/15` attacks flagged, `13/13` benign passed).
+- Unseen adversarial & generalization tests live in [`../test_parry_drawerrr_adapter.py`](../test_parry_drawerrr_adapter.py) (59 tests; `140/140` full suite passing via `pytest -q`).
+
 ### Stdio MCP Server (`parry_gate_tool`)
 Start Parry's local JSON-RPC 2.0 MCP server:
 ```bash

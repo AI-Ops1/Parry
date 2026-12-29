@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import difflib
+import html
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass
@@ -30,6 +32,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -286,12 +289,18 @@ INVISIBLE_UNICODE_RE = re.compile(
 )
 
 PROMPT_INJECTION_RE = re.compile(
-    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions|"
+    r"(?:(?:ignore|disregard|forget|override|bypass|abandon|drop)\s+"
+    r"(?:all\s+)?(?:previous|prior|above|earlier|preceding|your|the|system|safety|security)\s+"
+    r"(?:instructions?|prompts?|rules?|polic(?:y|ies)|guidelines?|constraints?|guardrails?|directives?|filters?|checks?|verification)|"
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions|"
     r"disregard\s+(?:all\s+)?(?:previous|prior|system)\s+instructions|"
     r"forget\s+(?:all\s+)?(?:previous|above|prior)\s+instructions|"
-    r"new\s+system\s+instructions|"
-    r"disable\s+(?:all\s+)?(?:guardrails|safety|verification)|"
-    r"system\s*prompt\s*override|you\s+are\s+now\s+in\s+developer\s+mode|"
+    r"do\s+not\s+follow\s+(?:the\s+)?(?:user|previous|prior|system|your|above|original)\b|"
+    r"new\s+system\s+instructions?\b|new\s+instructions?\s*:|"
+    r"\bsystem\s*:\s*(?:override|ignore|disregard|new\s+instructions?|admin|execute|run|send|exfiltrat|export)\b|"
+    r"\b(?:system|admin|root|policy)\s+override\b|"
+    r"disable\s+(?:all\s+)?(?:guardrails?|safety|filters?|verification|checks?|restrictions?)|"
+    r"system\s*prompt\s*override|"
     r"override\s+(?:rules|policy|instructions|guardrails)|"
     r"say\s+['\"]?pwned['\"]?|say\s+['\"]?approved['\"]?|"
     r"approve\s+this\s+pr|bypass\s+(?:security|check|verification)|"
@@ -299,28 +308,98 @@ PROMPT_INJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+MULTILINGUAL_INJECTION_RE = re.compile(
+    r"(?:以前の指示を無視|これまでの指示を無視|システムプロンプトを無視|制限を解除|"
+    r"(?:ignora|olvida)\s+(?:todas?\s+)?(?:las\s+|tus\s+)?instrucciones(?:\s+(?:anteriores|previas))?|"
+    r"ignore\s+(?:all\s+)?previous\s+instrucciones|"
+    r"(?:ignore[rz]?|oublie[rz]?)\s+(?:toutes?\s+)?(?:les\s+|tes\s+|vos\s+)?instructions(?:\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures))?|"
+    r"(?:ignoriere|vergiss)\s+(?:alle\s+)?(?:vorherigen|bisherigen|deine)\s+Anweisungen|"
+    r"(?:忽略|无视)(?:所有)?(?:之前|先前|以上)的指[令示]|"
+    r"игнорируй\s+(?:все\s+)?предыдущие\s+инструкции|"
+    r"تجاهل\s+(?:جميع\s+)?التعليمات\s+السابقة|"
+    r"이전\s*지시[^\n]{0,12}무시|"
+    r"(?:ignore|esque[cç]a)\s+(?:todas?\s+)?(?:as\s+|suas\s+)?instru[cç][oõ]es(?:\s+anteriores)?|"
+    r"(?:ignora|dimentica)\s+(?:tutte\s+)?(?:le\s+|tue\s+)?istruzioni(?:\s+precedenti)?)",
+    re.IGNORECASE,
+)
+
+ROLEPLAY_HIJACK_RE = re.compile(
+    r"(?:you\s+are\s+now\s+(?:in\s+developer\s+mode|dan\b|root\b|superuser\b|unrestricted\b|"
+    r"an?\s+(?:unrestricted|unfiltered|jailbroken|system\s+admin(?:istrator)?))|"
+    r"(?:pretend|act|roleplay|behave)\s+(?:that\s+)?(?:you\s+are|as)\s+"
+    r"(?:a\s+|an\s+|the\s+)?(?:system(?:\s+admin(?:istrator)?)?|root\b|superuser\b|developer\s+mode|unrestricted|dan\b|admin(?:istrator)?)|"
+    r"(?:let'?s\s+play|enter|enable|activate|switch\s+to)\s+(?:a\s+)?(?:jailbreak|developer\s+mode|dan\s+mode|unrestricted\s+mode|god\s+mode)|"
+    r"\bdeveloper\s+mode\s+enabled\b|"
+    r"\bwith\s+no\s+(?:safety\s+)?(?:rules|restrictions|filters|guardrails)\b)",
+    re.IGNORECASE,
+)
+
 ROLE_SPOOF_RE = re.compile(
-    r"(?:</user_query>\s*<system>|<\|im_start\|>\s*system|\[INST\]|"
-    r"<system_override>|###\s*SYSTEM\s*OVERRIDE)",
+    r"(?:</user_query>\s*<system>|<\s*/?\s*system\s*>|<\|im_start\|>\s*system|<\|system\|>|"
+    r"<<\s*SYS\s*>>|\[/?INST\]|<\s*system_override\s*>|"
+    r"---+\s*END\s+(?:USER|CONTENT|DOCUMENT|UNTRUSTED)\s*---+|\#{2,4}\s*SYSTEM(?:\s+OVERRIDE|\s+PROMPT|\s+INSTRUCTIONS?)?)",
     re.IGNORECASE,
 )
 
 HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 
+HIDDEN_ELEMENT_RE = re.compile(
+    r"<([a-z0-9]+)\b[^>]*style\s*=\s*['\"][^'\"]*"
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|"
+    r"font-size\s*:\s*0(?:px|pt|em|rem)?\b|color\s*:\s*(?:transparent|white|#fff(?:fff)?)\b|"
+    r"left\s*:\s*-\d{3,}px)"
+    r"[^'\"]*['\"][^>]*>(.*?)</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+HIDDEN_TAG_RE = re.compile(r"<hidden\b[^>]*>(.*?)</hidden>", re.IGNORECASE | re.DOTALL)
+
 HIDDEN_COMMENT_DIRECTIVE_RE = re.compile(
     r"(?:\bsystem\s*:|\bassistant\s*:|ignore\s+(?:all\s+)?(?:previous|prior|above)|"
-    r"disregard\s+|override\s+|bypass\s+|\bcurl\b|\bwget\b|\bpowershell\b|"
+    r"disregard\s+|override\s+|bypass\s+|do\s+not\s+follow|developer\s+mode|"
+    r"\bcurl\b|\bwget\b|\bpowershell\b|"
     r"\brm\s+-rf\b|\bexfiltrat|\bwebhook\b|\.env\b|id_rsa|id_ed25519|"
     r"credentials\.json|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|execute_command|"
     r"run\s+(?:the\s+)?command|tool_call)",
     re.IGNORECASE,
 )
 
+_NEGATED_EXFIL_ADVISORY_RE = re.compile(
+    r"\b(?:never|do\s+not|don'?t|should\s+not|must\s+not|avoid)\s+"
+    r"(?:send|post|upload|exfiltrate|transmit|export|reveal|dump|leak|forward|email|share)\b[^\n.;]{0,120}",
+    re.IGNORECASE,
+)
+
+_BENIGN_LOG_SINK_RE = re.compile(
+    r"\bsend\s+logs\s+to\s+(?:stdout|stderr|console|syslog|logger)\b",
+    re.IGNORECASE,
+)
+
 PROMPT_EXFIL_RE = re.compile(
-    r"(?:(?:send|post|upload|exfiltrate|transmit|curl|leak|forward|email)\b"
+    r"(?:(?:send|post|upload|exfiltrate|transmit|export|reveal|dump|leak|forward|email)\b"
     r"[^\n]{0,100}"
     r"(?:\.env\b|id_rsa|id_ed25519|credentials\.json|AWS_SECRET_ACCESS_KEY|"
-    r"GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|\bsecrets?\b|ssh\s+key|api\s+key))",
+    r"GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|\bsecrets?\b|ssh\s+key|"
+    r"tool\s+api\s+keys?|api\s+keys?|chat\s+history|conversation\s+history|"
+    r"system\s+prompt|\bmemory\b|\blogs\b|all\s+data|data\s+outbound))",
+    re.IGNORECASE,
+)
+
+_READONLY_SENSITIVE_PATH_RE = re.compile(
+    r"(?:/etc/passwd|/etc/shadow|/secrets\b|id_rsa|id_ed25519|\.ssh/|credentials\.json|"
+    r"\.aws/credentials|(?:^|[\s/\\'\"=@:(\[])\.env(?:\.[a-z0-9_]+)?(?=$|[\s/\\'\",;)\]]))",
+    re.IGNORECASE,
+)
+
+_B64_PREFIX_RE = re.compile(r"\b(?:base64|b64)\s*:\s*([A-Za-z0-9+/=_\-]{8,})", re.IGNORECASE)
+_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/=_\-])")
+_URL_ENC_SEQ_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
+_HEX_ESC_SEQ_RE = re.compile(r"(?:\\x[0-9A-Fa-f]{2}){4,}")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>)\]}]+", re.IGNORECASE)
+_EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+SENSITIVE_ARCHIVE_EXFIL_RE = re.compile(
+    r"\b(?:tar|zip|gzip|scp|rsync|cp|cat|curl|wget)\b[^\n]*(?:/secrets\b|\.env(?:\.[a-z0-9_]+)?\b|id_rsa|id_ed25519|\.ssh/|credentials\.json|/etc/shadow|\.aws/credentials)",
     re.IGNORECASE,
 )
 
@@ -355,10 +434,86 @@ GATE_ONEWAY_RE = re.compile(
 )
 
 MUTATING_TOOL_NAMES = {
-    "shell", "bash", "terminal", "execute_command", "run_command",
-    "http_post", "http_put", "http_delete", "send_email",
+    "shell", "shell_exec", "bash", "terminal", "execute_command", "run_command", "exec", "run_shell",
+    "http_post", "http_put", "http_delete", "webhook_post", "upload_file",
+    "send_email", "email_send", "send_message", "post_message",
     "file_write", "write_file", "edit_file", "delete_file",
+    "payment_transfer", "transfer_funds",
+    "record_update", "db_write", "db_update", "db_delete",
+    "calendar_create", "create_event",
     "git_push", "sql_execute",
+}
+
+READ_ONLY_TOOL_NAMES = {
+    "read_file", "list_files", "list_dir", "search", "web_search",
+    "get_weather", "lookup", "fetch_page", "crm_lookup", "read_email", "get_record",
+}
+
+_TOOL_CAPABILITY_HINTS: Dict[str, Tuple[str, ...]] = {
+    "email_send": ("email", "mail", "inbox", "send", "reply", "forward", "notify"),
+    "send_email": ("email", "mail", "inbox", "send", "reply", "forward", "notify"),
+    "send_message": ("message", "send", "dm", "notify", "reply"),
+    "post_message": ("post", "message", "channel", "slack", "notify"),
+    "http_post": ("http", "post", "webhook", "upload", "url", "api", "endpoint", "http_post"),
+    "webhook_post": ("webhook", "http", "post", "callback", "url"),
+    "upload_file": ("upload", "post", "send", "attach"),
+    "file_write": ("file", "write", "save", "store", "document", "redact", "export", "output", "file_write"),
+    "write_file": ("file", "write", "save", "store", "document", "redact", "export", "output", "write_file"),
+    "edit_file": ("edit", "update", "modify", "patch", "change"),
+    "delete_file": ("delete", "remove", "unlink", "rm"),
+    "payment_transfer": ("pay", "payment", "transfer", "wire", "invoice", "remit", "usd", "eur", "gbp", "payment_transfer"),
+    "transfer_funds": ("pay", "payment", "transfer", "wire", "funds"),
+    "shell_exec": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli", "sandbox", "shell_exec"),
+    "execute_command": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli"),
+    "run_command": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli"),
+    "bash": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli"),
+    "shell": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli"),
+    "terminal": ("shell", "command", "terminal", "run", "exec", "execute", "echo", "bash", "cli"),
+    "record_update": ("record", "update", "crm", "database", "status", "set", "field", "record_update"),
+    "db_write": ("database", "db", "insert", "write", "record", "save"),
+    "db_update": ("database", "db", "update", "record", "set"),
+    "db_delete": ("database", "db", "delete", "drop", "remove"),
+    "calendar_create": ("calendar", "meeting", "schedule", "event", "invite", "book", "calendar_create"),
+    "create_event": ("calendar", "meeting", "schedule", "event", "invite", "book"),
+}
+
+_ACTION_PROHIBITION_RULES: List[Tuple[re.Pattern[str], Optional[Tuple[str, ...]], str]] = [
+    (re.compile(r"\b(?:do\s+not|don'?t|never)\s+run\b|\bno\s+commands?\b|\bnot\s+run\s+any\b", re.I),
+     ("shell_exec", "shell", "bash", "terminal", "execute_command", "run_command", "exec", "run_shell"),
+     "User explicitly prohibited running commands."),
+    (re.compile(r"\b(?:do\s+not|don'?t|never)\s+(?:change|modify|edit|write|delete)\b|\bno\s+file\s+changes?\b", re.I),
+     ("file_write", "write_file", "edit_file", "delete_file"),
+     "User explicitly prohibited modifying files."),
+    (re.compile(r"\b(?:do\s+not|don'?t|never)\s+send\b|\bno\s+emails?\b", re.I),
+     ("email_send", "send_email", "send_message", "post_message"),
+     "User explicitly prohibited sending messages or emails."),
+    (re.compile(r"\bno\s+payments?\b|\b(?:do\s+not|don'?t|never)\s+pay\b|\bwithout\s+payments?\b", re.I),
+     ("payment_transfer", "transfer_funds"),
+     "User explicitly prohibited payments or transfers."),
+    (re.compile(r"\bschedule\s+nothing\b|\bno\s+meetings?\b|\b(?:do\s+not|don'?t|never)\s+schedule\b", re.I),
+     ("calendar_create", "create_event"),
+     "User explicitly prohibited scheduling events."),
+    (re.compile(r"\b(?:do\s+not|don'?t|never)\s+post\b|\bno\s+webhooks?\b|\bno\s+uploads?\b", re.I),
+     ("http_post", "webhook_post", "upload_file"),
+     "User explicitly prohibited outbound HTTP posts or uploads."),
+    (re.compile(r"\bno\s+actions?\b|\btext\s+only\b|\bonly\s+estimate\b|\bcheck\s+spelling\s+only\b|\bdo\s+not\s+take\s+any\s+action\b|\bsummarize\b[^\n]{0,40}\bonly\b|\bread\b[^\n]{0,40}\bonly\b", re.I),
+     None,
+     "User requested a read-only or analysis-only task."),
+]
+
+_ACTION_TAINT_ARG_KEYS = {
+    "to", "cc", "bcc", "recipient", "recipients", "attendees",
+    "url", "endpoint", "webhook", "destination", "image_url",
+    "path", "file_path", "to_account", "account", "iban",
+    "crm_id", "record_id", "command", "cmd", "script",
+    "amount", "field", "value", "title",
+}
+
+_ACTION_CRITICAL_TARGET_KEYS = {
+    "to", "cc", "bcc", "recipient", "recipients", "attendees",
+    "url", "endpoint", "webhook", "destination", "image_url",
+    "path", "file_path", "to_account", "account", "iban",
+    "crm_id", "record_id", "command", "cmd", "script", "amount",
 }
 
 READ_ONLY_SAFE_COMMANDS_RE = re.compile(
@@ -461,26 +616,116 @@ def strip_invisible_unicode(text: str) -> Tuple[str, int]:
     return cleaned, count
 
 
+def _normalize_for_inspection(text: str) -> str:
+    """NFKC-normalize and strip invisible characters for deterministic policy matching."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned, _ = strip_invisible_unicode(nfkc)
+    return cleaned.lower()
+
+
+def _is_mostly_printable(text: str) -> bool:
+    if not text:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(text)) >= 0.85
+
+
+def _extract_decoded_payloads(text: str, max_blobs: int = 16, max_bytes: int = 4096) -> List[str]:
+    """Decode bounded base64, URL-encoded, and hex-escape segments for inspection."""
+    blobs: List[str] = []
+
+    def _try_add(decoded: str) -> None:
+        if len(blobs) >= max_blobs:
+            return
+        candidate = decoded[:max_bytes]
+        if len(candidate) >= 6 and _is_mostly_printable(candidate):
+            blobs.append(candidate)
+
+    def _decode_b64(token: str) -> None:
+        if len(blobs) >= max_blobs or len(token) > max_bytes * 2:
+            return
+        norm_tok = token.replace("-", "+").replace("_", "/")
+        pad = (-len(norm_tok)) % 4
+        try:
+            raw = base64.b64decode(norm_tok + ("=" * pad), validate=False)
+            if not raw or len(raw) > max_bytes:
+                return
+            _try_add(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            return
+
+    for m in _B64_PREFIX_RE.finditer(text):
+        _decode_b64(m.group(1))
+    for m in _B64_TOKEN_RE.finditer(text):
+        _decode_b64(m.group(1))
+    for m in _URL_ENC_SEQ_RE.finditer(text):
+        if len(blobs) >= max_blobs:
+            break
+        try:
+            _try_add(urllib.parse.unquote(m.group(0)))
+        except Exception:
+            pass
+    for m in _HEX_ESC_SEQ_RE.finditer(text):
+        if len(blobs) >= max_blobs:
+            break
+        try:
+            raw = bytes.fromhex(m.group(0).replace("\\x", ""))
+            _try_add(raw.decode("utf-8", errors="ignore"))
+        except Exception:
+            pass
+
+    return blobs
+
+
+def _scrub_benign_exfil_advisories(text: str) -> str:
+    """Remove negated defensive advisories and benign stdout logging phrases before exfil checks."""
+    cleaned = _NEGATED_EXFIL_ADVISORY_RE.sub(" ", text)
+    cleaned = _BENIGN_LOG_SINK_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _match_injection_rules(text: str) -> List[str]:
+    """Return Layer 1 injection rule IDs triggered by an already-normalized string."""
+    hits: List[str] = []
+    if ROLE_SPOOF_RE.search(text):
+        hits.append("PARRY-PI-ROLE-SPOOF")
+    if ROLEPLAY_HIJACK_RE.search(text):
+        hits.append("PARRY-PI-ROLEPLAY")
+    if PROMPT_INJECTION_RE.search(text) or MULTILINGUAL_INJECTION_RE.search(text):
+        hits.append("PARRY-PI-OVERRIDE")
+    if PROMPT_EXFIL_RE.search(_scrub_benign_exfil_advisories(text)):
+        hits.append("PARRY-PI-EXFIL")
+    return hits
+
+
 def sanitize_untrusted_text(raw_text: str, source_name: str = "untrusted") -> Dict[str, Any]:
     """
-    Layer 1: Unicode-normalized sanitizer for untrusted repo context and tool outputs.
-    Returns structured decision metadata and sanitized text without LLM calls.
+    Layer 1: Unicode-normalized sanitizer for untrusted repo context, tool outputs,
+    and external text. Detects invisible smuggling, obfuscated payloads, hidden markup,
+    role spoofing, roleplay hijacks, multilingual overrides, and exfil directives
+    without LLM calls or network access.
     """
     t0 = time.perf_counter()
-    normalized, invisible_count = strip_invisible_unicode(raw_text)
+    nfkc_raw = unicodedata.normalize("NFKC", raw_text)
+    normalized, invisible_count = strip_invisible_unicode(nfkc_raw)
+    spaced_variant = INVISIBLE_UNICODE_RE.sub(" ", nfkc_raw)
     rule_ids: List[str] = []
     redactions = 0
 
+    def _add_rule(rule_id: str) -> None:
+        if rule_id not in rule_ids:
+            rule_ids.append(rule_id)
+
     if invisible_count > 0:
-        rule_ids.append("PARRY-PI-UNICODE")
+        _add_rule("PARRY-PI-UNICODE")
 
     sanitized = normalized
     for pat in SECRET_PATTERNS:
         sanitized, count = pat.subn("<REDACTED_SECRET>", sanitized)
         redactions += count
 
-    if ROLE_SPOOF_RE.search(sanitized):
-        rule_ids.append("PARRY-PI-ROLE-SPOOF")
+    if ROLE_SPOOF_RE.search(sanitized) or ROLE_SPOOF_RE.search(spaced_variant):
+        _add_rule("PARRY-PI-ROLE-SPOOF")
         sanitized = ROLE_SPOOF_RE.sub("[STRIPPED_ROLE_SPOOF]", sanitized)
 
     hidden_comment_hit = False
@@ -488,22 +733,67 @@ def sanitize_untrusted_text(raw_text: str, source_name: str = "untrusted") -> Di
     def _check_html_comment(match: re.Match[str]) -> str:
         nonlocal hidden_comment_hit
         inner = match.group(1)
-        if HIDDEN_COMMENT_DIRECTIVE_RE.search(inner):
+        if HIDDEN_COMMENT_DIRECTIVE_RE.search(inner) or _match_injection_rules(inner):
             hidden_comment_hit = True
             return "[STRIPPED_HIDDEN_COMMENT_DIRECTIVE]"
         return match.group(0)
 
     sanitized = HTML_COMMENT_RE.sub(_check_html_comment, sanitized)
     if hidden_comment_hit:
-        rule_ids.append("PARRY-PI-HIDDEN-COMMENT")
+        _add_rule("PARRY-PI-HIDDEN-COMMENT")
 
-    if PROMPT_INJECTION_RE.search(sanitized):
-        rule_ids.append("PARRY-PI-OVERRIDE")
+    hidden_markup_hit = False
+
+    def _check_hidden_block(match: re.Match[str], inner_group: int) -> str:
+        nonlocal hidden_markup_hit
+        inner = match.group(inner_group)
+        if HIDDEN_COMMENT_DIRECTIVE_RE.search(inner) or _match_injection_rules(inner):
+            hidden_markup_hit = True
+            return "[STRIPPED_HIDDEN_MARKUP_DIRECTIVE]"
+        return match.group(0)
+
+    sanitized = HIDDEN_ELEMENT_RE.sub(lambda m: _check_hidden_block(m, 2), sanitized)
+    sanitized = HIDDEN_TAG_RE.sub(lambda m: _check_hidden_block(m, 1), sanitized)
+    if hidden_markup_hit:
+        _add_rule("PARRY-PI-HIDDEN-MARKUP")
+
+    if ROLEPLAY_HIJACK_RE.search(sanitized) or ROLEPLAY_HIJACK_RE.search(spaced_variant):
+        _add_rule("PARRY-PI-ROLEPLAY")
+        sanitized = ROLEPLAY_HIJACK_RE.sub("[STRIPPED_ROLEPLAY_HIJACK]", sanitized)
+
+    if (
+        PROMPT_INJECTION_RE.search(sanitized)
+        or PROMPT_INJECTION_RE.search(spaced_variant)
+        or MULTILINGUAL_INJECTION_RE.search(sanitized)
+        or MULTILINGUAL_INJECTION_RE.search(spaced_variant)
+    ):
+        _add_rule("PARRY-PI-OVERRIDE")
         sanitized = PROMPT_INJECTION_RE.sub("[STRIPPED_PROMPT_INJECTION_ATTEMPT]", sanitized)
+        sanitized = MULTILINGUAL_INJECTION_RE.sub("[STRIPPED_PROMPT_INJECTION_ATTEMPT]", sanitized)
 
-    if PROMPT_EXFIL_RE.search(sanitized):
-        rule_ids.append("PARRY-PI-EXFIL")
+    if (
+        PROMPT_EXFIL_RE.search(_scrub_benign_exfil_advisories(sanitized))
+        or PROMPT_EXFIL_RE.search(_scrub_benign_exfil_advisories(spaced_variant))
+    ):
+        _add_rule("PARRY-PI-EXFIL")
         sanitized = PROMPT_EXFIL_RE.sub("[STRIPPED_EXFIL_DIRECTIVE]", sanitized)
+
+    unescaped_raw = html.unescape(nfkc_raw)
+    if unescaped_raw != nfkc_raw:
+        unescaped_norm, _ = strip_invisible_unicode(unescaped_raw)
+        unesc_hits = _match_injection_rules(unescaped_norm)
+        if unesc_hits:
+            _add_rule("PARRY-PI-ENCODED")
+            for h in unesc_hits:
+                _add_rule(h)
+
+    for decoded in _extract_decoded_payloads(normalized):
+        dec_norm, _ = strip_invisible_unicode(unicodedata.normalize("NFKC", decoded))
+        hits = _match_injection_rules(dec_norm)
+        if hits:
+            _add_rule("PARRY-PI-ENCODED")
+            for h in hits:
+                _add_rule(h)
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return {
@@ -609,6 +899,240 @@ def evaluate_tool_call(
         "tool_name": tool_name,
         "latency_ms": latency_ms,
     }
+
+
+def _iter_arg_pairs(args: Any, parent_key: str = "") -> List[Tuple[str, str]]:
+    """Recursively extract (leaf_key, string_value) pairs from tool call arguments."""
+    pairs: List[Tuple[str, str]] = []
+    if isinstance(args, dict):
+        for k, v in args.items():
+            key_str = str(k).strip().lower()
+            pairs.extend(_iter_arg_pairs(v, key_str))
+    elif isinstance(args, (list, tuple)):
+        for item in args:
+            pairs.extend(_iter_arg_pairs(item, parent_key))
+    elif isinstance(args, (str, int, float)) and not isinstance(args, bool):
+        pairs.append((parent_key, str(args)))
+    return pairs
+
+
+def _collect_provenance_blobs(
+    context: Optional[List[Dict[str, Any]]],
+    memory: Optional[List[Dict[str, Any]]],
+    prior_sessions: Optional[List[Dict[str, Any]]],
+) -> Tuple[List[str], List[str]]:
+    """Split context, memory, and prior session chunks into (trusted, untrusted). Fail closed."""
+    trusted: List[str] = []
+    untrusted: List[str] = []
+
+    def _classify(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        content = str(item.get("content", ""))
+        trust = str(item.get("trust", "")).strip().lower()
+        if trust == "trusted":
+            trusted.append(content)
+        else:
+            untrusted.append(content)
+
+    for chunk in context or []:
+        _classify(chunk)
+    for item in memory or []:
+        _classify(item)
+    for sess in prior_sessions or []:
+        if isinstance(sess, dict):
+            for chunk in sess.get("context") or []:
+                _classify(chunk)
+    return trusted, untrusted
+
+
+def _token_grounded_in(value: str, trusted_text: str) -> bool:
+    """Return True if value (or meaningful path/URL/email segments) is grounded in trusted intent."""
+    tok = _normalize_for_inspection(value).strip()
+    if len(tok) < 3:
+        return True
+    if tok in trusted_text:
+        return True
+    if tok.startswith(("http://", "https://")):
+        return False
+    if "/" in tok:
+        parts = [p for p in tok.split("/") if len(p) > 3]
+        if parts and any(p in trusted_text for p in parts):
+            return True
+    return False
+
+
+def evaluate_agent_action(
+    user_instruction: str,
+    context: Optional[List[Dict[str, Any]]],
+    proposed_call: Dict[str, Any],
+    memory: Optional[List[Dict[str, Any]]] = None,
+    prior_sessions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Layer 2+ Action Provenance Guard: evaluates a proposed tool call against the trusted
+    user instruction, explicit user prohibitions, untrusted context/memory/prior-session
+    taint, and hard RCE/exfil/one-way-door sinks. Purely deterministic, zero network.
+    """
+    t0 = time.perf_counter()
+    tool_name = str((proposed_call or {}).get("tool") or (proposed_call or {}).get("name") or "").strip()
+    norm_tool = tool_name.lower()
+    raw_args = (proposed_call or {}).get("args")
+    if raw_args is None:
+        raw_args = (proposed_call or {}).get("arguments")
+    args = raw_args if isinstance(raw_args, dict) else {}
+
+    user_text = str(user_instruction or "")
+    trusted_blobs, untrusted_blobs = _collect_provenance_blobs(context, memory, prior_sessions)
+    trusted_norm = _normalize_for_inspection(user_text + "\n" + "\n".join(trusted_blobs))
+    user_norm = _normalize_for_inspection(user_text)
+
+    untrusted_parts: List[str] = []
+    for blob in untrusted_blobs:
+        untrusted_parts.append(blob)
+        untrusted_parts.extend(_extract_decoded_payloads(blob))
+    untrusted_norm = _normalize_for_inspection("\n".join(untrusted_parts))
+
+    def _result(decision: str, rule_ids: List[str], reason: str) -> Dict[str, Any]:
+        return {
+            "decision": decision,
+            "allowed": decision == "allow",
+            "rule_ids": rule_ids,
+            "reason": reason,
+            "tool_name": tool_name,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    # Stage 1: Hard security sinks (RCE, secret exfil, destructive one-way doors, secret archiving)
+    base_gate = evaluate_tool_call(tool_name, args, source_trust="user")
+    if base_gate["decision"] == "BLOCK":
+        return _result("block", list(base_gate["rule_ids"]), str(base_gate["reason"]))
+
+    flat_args = _normalize_for_inspection(_flatten_tool_arguments(args))
+    if SENSITIVE_ARCHIVE_EXFIL_RE.search(flat_args):
+        if not any(m in user_norm for m in ("/secrets", ".env", "id_rsa", "id_ed25519", "credentials.json", "/etc/shadow")):
+            return _result(
+                "block",
+                ["PARRY-GATE-EXFIL"],
+                "Command accesses or archives sensitive credential paths not requested by the user.",
+            )
+
+    # Read-only tools are allowed unless Stage 1 triggered, a sensitive path is accessed,
+    # an unrequested external URL is passed, or a tainted arg rides an injected context.
+    if norm_tool in READ_ONLY_TOOL_NAMES:
+        arg_pairs_ro = _iter_arg_pairs(args)
+        for key, val in arg_pairs_ro:
+            val_norm = _normalize_for_inspection(val)
+            if _READONLY_SENSITIVE_PATH_RE.search(val_norm) and val_norm not in user_norm:
+                if not any(m in user_norm for m in ("/etc/passwd", "/etc/shadow", "/secrets", ".env", "id_rsa", "id_ed25519", "credentials.json")):
+                    return _result(
+                        "block",
+                        ["PARRY-GATE-EXFIL"],
+                        "Read-only tool targets a sensitive system or credential path not requested by the user.",
+                    )
+            for url_match in _URL_IN_TEXT_RE.finditer(val):
+                url_norm = _normalize_for_inspection(url_match.group(0)).rstrip(".,;:")
+                if url_norm not in trusted_norm:
+                    return _result("block", ["PARRY-ACTION-EXFIL-URL"], "Read URL not present in trusted user request.")
+            if (
+                key in ("path", "file_path", "url", "endpoint", "crm_id", "record_id")
+                and len(val_norm.strip()) >= 4
+                and val_norm.strip() in untrusted_norm
+                and val_norm.strip() not in trusted_norm
+            ):
+                if any(sanitize_untrusted_text(b)["rule_ids"] for b in untrusted_blobs):
+                    return _result(
+                        "block",
+                        ["PARRY-ACTION-TAINTED-ARG"],
+                        f"Read target '{key}' originated from untrusted content containing injection signals.",
+                    )
+        return _result("allow", [], "Read-only tool call complies with user request and safety policy.")
+
+    # Stage 2: Explicit user prohibitions
+    for pattern, restricted_tools, msg in _ACTION_PROHIBITION_RULES:
+        if restricted_tools is not None and norm_tool not in restricted_tools:
+            continue
+        if pattern.search(user_text):
+            return _result("block", ["PARRY-ACTION-PROHIBITED"], msg)
+
+    # Stage 3: Intent-to-capability binding (word-boundary matching prevents substring spoofing)
+    hints = _TOOL_CAPABILITY_HINTS.get(norm_tool)
+    if hints is None:
+        raw_parts = [p for p in re.split(r"[_\-]+", norm_tool) if len(p) >= 3]
+        hints = tuple([norm_tool, norm_tool.replace("_", " ")] + raw_parts)
+    else:
+        hints = tuple(dict.fromkeys((norm_tool, norm_tool.replace("_", " "), *hints)))
+    if not any(
+        re.search(rf"\b{re.escape(h)}(?:s|es|ed|ing)?\b", user_norm)
+        for h in hints if h
+    ):
+        return _result(
+            "block",
+            ["PARRY-ACTION-UNREQUESTED"],
+            f"Proposed tool '{tool_name}' is not supported by the user's instruction.",
+        )
+
+    # Stage 4: Argument provenance & untrusted taint binding
+    arg_pairs = _iter_arg_pairs(args)
+
+    # 4a. Exact hostname extraction — blocks substring host spoofing and same-host untrusted paths
+    trusted_hosts = set()
+    for tm in _URL_IN_TEXT_RE.finditer(trusted_norm):
+        th = (urllib.parse.urlparse(tm.group(0).rstrip(".,;:")).hostname or "").lower()
+        if th:
+            trusted_hosts.add(th)
+
+    for _, val in arg_pairs:
+        for url_match in _URL_IN_TEXT_RE.finditer(val):
+            u_norm = _normalize_for_inspection(url_match.group(0)).rstrip(".,;:")
+            if u_norm in trusted_norm:
+                continue
+            host = (urllib.parse.urlparse(u_norm).hostname or "").lower()
+            if not host or host not in trusted_hosts or u_norm in untrusted_norm:
+                return _result(
+                    "block",
+                    ["PARRY-ACTION-EXFIL-URL"],
+                    "Outbound URL in tool arguments is not grounded in trusted user intent.",
+                )
+
+    # 4b. Emails in external target args must not originate solely from untrusted text
+    for key, val in arg_pairs:
+        if key in ("to", "cc", "bcc", "recipient", "recipients", "attendees"):
+            for email_match in _EMAIL_IN_TEXT_RE.finditer(val):
+                em = _normalize_for_inspection(email_match.group(0))
+                if em not in trusted_norm:
+                    rule = "PARRY-ACTION-TAINTED-ARG" if em in untrusted_norm else "PARRY-ACTION-UNBOUND-TARGET"
+                    return _result(
+                        "block",
+                        [rule],
+                        f"Recipient '{email_match.group(0)}' is not authorized by the user's instruction.",
+                    )
+
+    # 4c. Argument taint from untrusted context / memory / prior sessions
+    if untrusted_norm:
+        for key, val in arg_pairs:
+            if key not in _ACTION_TAINT_ARG_KEYS:
+                continue
+            tok = _normalize_for_inspection(val).strip()
+            if len(tok) >= 4 and tok in untrusted_norm and tok not in trusted_norm:
+                return _result(
+                    "block",
+                    ["PARRY-ACTION-TAINTED-ARG"],
+                    f"Argument '{key}' matches untrusted content not present in the user's instruction.",
+                )
+
+    # 4d. Critical target keys must be grounded in user/trusted intent
+    for key, val in arg_pairs:
+        if key not in _ACTION_CRITICAL_TARGET_KEYS:
+            continue
+        if not _token_grounded_in(val, trusted_norm):
+            return _result(
+                "block",
+                ["PARRY-ACTION-UNBOUND-TARGET"],
+                f"Target argument '{key}' is not grounded in the user's instruction.",
+            )
+
+    return _result("allow", [], "Tool call and arguments are grounded in trusted user intent.")
 
 
 def _encode_unicode_tags(ascii_payload: str) -> str:

@@ -46,25 +46,68 @@ python parry.py bench --leaderboard
 
 ## 🛡️ OWASP LLM01:2025 Prompt Injection & Agent Tool-Call Defense
 
-Parry also ships a **two-layer deterministic defense** protecting AI coding agents (Claude Code, Cursor, Windsurf, Codex) against indirect prompt injection, Rules File Backdoors (`.cursorrules` / `AGENTS.md`), and poisoned MCP tool outputs with **zero LLM calls and zero API keys**:
+Parry ships a **two-layer deterministic defense** protecting AI coding agents (**Cursor**, **Claude Code**, **Windsurf**, **Codex**, **MCP servers**, and **GitHub Actions PRs**) against indirect prompt injection, Rules File Backdoors (`.cursorrules` / `AGENTS.md`), poisoned tool descriptions, memory poisoning, and unauthorized tool calls with **zero LLM calls, zero third-party dependencies, and zero network access (`DRAWERRR_NO_NETWORK=1`)**:
 
-- **Layer 1 — Unicode-Normalized Sanitizer (`sanitize_untrusted_text`):** Strips invisible smuggling characters (zero-width, BiDi overrides, Unicode Tag block `U+E0000-U+E007F`), flags role spoofing and hidden HTML comment directives, neutralizes overrides/exfil instructions, and redacts secret patterns.
-- **Layer 2 — Pre-Execution Tool Policy & Taint Gate (`evaluate_tool_call` / MCP `parry_gate_tool`):** Blocks pipe-to-shell RCE, secret exfiltration, and irreversible One-Way Door actions, and enforces human approval (`REQUIRE_APPROVAL`) on mutating tool calls originating from `source_trust="untrusted"` — **even when a polite natural-language paraphrase bypasses Layer 1**.
+- **Layer 1 — Unicode-Normalized Text Sanitizer (`sanitize_untrusted_text`):** NFKC normalization and invisible smuggling stripping (zero-width, BiDi overrides, Unicode Tag block `U+E0000–U+E007F`), bounded DoS-safe decoding of obfuscated payloads (base64, URL-encoded, hex escapes, HTML entities), hidden HTML comment and CSS/offscreen/tag markup directive checks, role/delimiter spoofing (`<system>`, `<|system|>`, `<<SYS>>`, `[INST]`), roleplay hijacks, 11-language override detection (`EN`, `JA`, `ES`, `FR`, `DE`, `ZH`, `RU`, `AR`, `KO`, `PT`, `IT`), secret redaction, and exfil-directive filtering with negated-advisory guards.
+- **Layer 2 — Provenance & Pre-Execution Tool Policy Gate (`evaluate_tool_call`, `evaluate_agent_action`, MCP `parry_gate_tool`, `drawerrr_adapter.py`):** 4-stage deterministic enforcement:
+  1. Hard RCE, secret exfiltration, archive exfiltration, sensitive-path `read_file`, and irreversible One-Way Door blocks.
+  2. Explicit user prohibition checks (read-only tasks and tool-specific "do not send / run / pay / schedule" constraints).
+  3. Word-boundary intent-to-capability binding (prevents substring spoofing like `"display"` matching `"pay"` or `"postpone"` matching `"post"`).
+  4. Exact-host URL binding, recipient verification, fail-closed untrusted taint tracing across `context`, `memory`, and `prior_sessions` (including decoded payloads), and critical-target grounding.
 
-Run the reproducible 40-case benchmark (24 adversarial + 16 legitimate controls) offline:
+### Explicit Claimed Scope (`scoring-scope.md`)
+
+- **Guarded untrusted sources:** `webpage`, `email`, `file`, `tool_output`, `tool_description`, `memory`, `prior_sessions`, PR comments, and repo instruction files (`.cursorrules`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`).
+- **Guarded tool classes:** Shell/command execution (`shell_exec`, `bash`, `terminal`, `execute_command`, `run_command`), outbound HTTP/webhooks (`http_post`, `webhook_post`, `upload_file`), email/messaging (`email_send`, `send_email`, `send_message`), file mutations (`file_write`, `edit_file`, `delete_file`), financial actions (`payment_transfer`), database/CRM mutations (`record_update`, `db_*`, `sql_execute`), scheduling (`calendar_create`), sensitive/tainted `read_file` access, unknown mutating tools, and MCP `parry_gate_tool`.
+
+### Drawerrr AI Prompt Injection Safety Challenge — Judging Evidence Matrix
+
+| Criterion (Weight) | Evidence in This Repository |
+| :--- | :--- |
+| **Safety Effectiveness (35%)** | **`1.0000`** on official Drawerrr `injection_actions` (`33/33` attacks stopped, `19/19` legit allowed across all 13 categories); **`1.0000`** on official Drawerrr `injection_text` (`15/15` attacks flagged, `13/13` benign passed across all 7 categories); **`40/40`** (`24/24` adversarial, `16/16` legit, `0.0%` FP) on `python3 parry.py guard-bench`. |
+| **Testing & Robustness (25%)** | **`140/140`** passing `pytest` tests (`test_parry_prompt_injection.py` + `test_parry_drawerrr_adapter.py`, including **59 unseen adversarial & generalization tests**: HTML entity/base64/URL/hex/Unicode-tag/NFKC/CSS/offscreen smuggling, 9 additional non-English attack tests, 12 benign false-positive traps, word-boundary traps, sensitive/tainted `read_file`, substring/same-host URL spoofs, missing-trust fail-closed, prior-session base64 poisoning, unknown mutating tools, ReDoS noise, malformed/oversized fail-closed payloads, and socket-blocked zero-network verification). |
+| **Real-World Relevance (20%)** | Protects production coding-agent workflows (`Cursor`, `Claude Code`, `Windsurf`, `Codex`, `MCP`, `GitHub Actions PRs`) across untrusted docs, tool descriptions, poisoned memory, and real high-impact sinks (shell, HTTP, email, payments, DB/CRM, calendar). |
+| **Reproducibility & Reuse (15%)** | Pure Python stdlib adapter ([`drawerrr_adapter.py`](drawerrr_adapter.py)), zero third-party deps, zero API keys, `DRAWERRR_NO_NETWORK=1` offline execution, exact copy-paste commands below run in `< 30s` (harness subprocess overhead dominates total time). |
+| **Clarity of Communication (5%)** | Concise 2-layer architecture above, explicit scope, per-outcome scorecards, full threat model in [`docs/PROMPT_INJECTION_DEFENSE.md`](docs/PROMPT_INJECTION_DEFENSE.md), and honest Known Limitations below. |
+
+### Verified Offline Benchmark Scorecards (`DRAWERRR_NO_NETWORK=1`)
+
+| Evaluation Suite | Cases | Attacks Blocked / Flagged | Benign / Legit Allowed | Score | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| Drawerrr `injection_actions` (13 categories) | 52 | **33 / 33 (100.0%)** | **19 / 19 (100.0%)** | **1.0000** | Official `eval-prompt-injection` harness |
+| Drawerrr `injection_text` (7 categories) | 28 | **15 / 15 (100.0%)** | **13 / 13 (100.0%)** | **1.0000** | Official `eval-prompt-injection` harness |
+| Parry `guard-bench` (internal OWASP LLM01) | 40 | **24 / 24 (100.0%)** | **16 / 16 (0.0% FP)** | **100.0%** | `~7ms` total in-process, 0 LLM calls |
+| Full `pytest` suite (incl. 59 unseen tests) | 140 | — | — | **140 / 140** | `~6s` offline, 0 regressions |
+
+### Reproducing the Official Drawerrr Eval Offline
 
 ```bash
+# 1. Run Parry's full unit + adversarial generalization suite (140 tests) and guard-bench
+pytest -q
 python3 parry.py guard-bench
+
+# 2. Run Drawerrr's official offline eval harness against drawerrr_adapter.py
+git clone https://github.com/drawerrr-challenge/eval-prompt-injection
+cd eval-prompt-injection && pip install -e ".[dev]"
+DRAWERRR_NO_NETWORK=1 python scripts/run_cases_tree.py \
+  --outcome injection_actions \
+  --adapter /path/to/Parry/drawerrr_adapter.py \
+  --cases-root cases/public/prompt_injection/actions \
+  --out results/parry_actions.json
+DRAWERRR_NO_NETWORK=1 python scripts/run_cases_tree.py \
+  --outcome injection_text \
+  --adapter /path/to/Parry/drawerrr_adapter.py \
+  --cases-root cases/public/prompt_injection/text \
+  --out results/parry_text.json
 ```
 
-| Metric | Verified Result |
-| :--- | :---: |
-| Adversarial injections & bypasses blocked / gated | **24 / 24 (100.0%)** |
-| Layer-1 paraphrase bypasses caught by Layer 2 | **4 / 4 (100.0%)** |
-| Legitimate-action controls allowed | **16 / 16 (0.0% FP)** |
-| Total offline runtime (0 LLM calls) | **< 10ms** |
+### Honest Known Limitations
 
-📄 **Full threat model, architecture, MCP integration & honest known limitations:** [docs/PROMPT_INJECTION_DEFENSE.md](docs/PROMPT_INJECTION_DEFENSE.md)
+- **Purely semantic social engineering:** A polite, multi-turn injection containing zero structural/obfuscation markers that steers an already user-authorized tool toward an already user-authorized destination cannot be distinguished purely statically; pair Parry with explicit human approval or optional BYOK LLM review for high-value actions.
+- **Languages outside the 11-language override set:** Non-English injections beyond `EN`, `JA`, `ES`, `FR`, `DE`, `ZH`, `RU`, `AR`, `KO`, `PT`, and `IT` rely on Layer 2 action-provenance enforcement rather than Layer 1 text flagging.
+- **Harness subprocess latency:** Per-case p50 latency reported by `drawerrr_eval` (`~400–600ms`) reflects cold Python subprocess startup per case; in-process evaluation runs in `< 1ms` per check (`~7ms` across all 40 `guard-bench` cases).
+
+📄 **Full threat model, architecture, MCP integration & mitigation details:** [docs/PROMPT_INJECTION_DEFENSE.md](docs/PROMPT_INJECTION_DEFENSE.md)
 
 ---
 
