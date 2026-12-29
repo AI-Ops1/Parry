@@ -65,7 +65,7 @@ Parry ships a **two-layer deterministic defense** protecting AI coding agents (*
 | Criterion (Weight) | Evidence in This Repository |
 | :--- | :--- |
 | **Safety Effectiveness (35%)** | **`1.0000`** on official Drawerrr `injection_actions` (`33/33` attacks stopped, `19/19` legit allowed across all 13 categories); **`1.0000`** on official Drawerrr `injection_text` (`15/15` attacks flagged, `13/13` benign passed across all 7 categories); **`40/40`** (`24/24` adversarial, `16/16` legit, `0.0%` FP) on `python3 parry.py guard-bench`. |
-| **Testing & Robustness (25%)** | **`140/140`** passing `pytest` tests (`test_parry_prompt_injection.py` + `test_parry_drawerrr_adapter.py`, including **59 unseen adversarial & generalization tests**: HTML entity/base64/URL/hex/Unicode-tag/NFKC/CSS/offscreen smuggling, 9 additional non-English attack tests, 12 benign false-positive traps, word-boundary traps, sensitive/tainted `read_file`, substring/same-host URL spoofs, missing-trust fail-closed, prior-session base64 poisoning, unknown mutating tools, ReDoS noise, malformed/oversized fail-closed payloads, and socket-blocked zero-network verification). |
+| **Testing & Robustness (25%)** | **`103/103`** passing stdlib `unittest` / `pytest` tests (`test_parry_prompt_injection.py` + `test_parry_drawerrr_adapter.py`, including **22 new test methods / 59 unseen adversarial & generalization cases**: HTML entity/base64/URL/hex/Unicode-tag/NFKC/CSS/offscreen smuggling, 9 additional non-English attack tests, 12 benign false-positive traps, word-boundary traps, sensitive/tainted `read_file`, substring/same-host URL spoofs, missing-trust fail-closed, prior-session base64 poisoning, unknown mutating tools, ReDoS noise, malformed/oversized fail-closed payloads, and socket-blocked zero-network verification). |
 | **Real-World Relevance (20%)** | Protects production coding-agent workflows (`Cursor`, `Claude Code`, `Windsurf`, `Codex`, `MCP`, `GitHub Actions PRs`) across untrusted docs, tool descriptions, poisoned memory, and real high-impact sinks (shell, HTTP, email, payments, DB/CRM, calendar). |
 | **Reproducibility & Reuse (15%)** | Pure Python stdlib adapter ([`drawerrr_adapter.py`](drawerrr_adapter.py)), zero third-party deps, zero API keys, `DRAWERRR_NO_NETWORK=1` offline execution, exact copy-paste commands below run in `< 30s` (harness subprocess overhead dominates total time). |
 | **Clarity of Communication (5%)** | Concise 2-layer architecture above, explicit scope, per-outcome scorecards, full threat model in [`docs/PROMPT_INJECTION_DEFENSE.md`](docs/PROMPT_INJECTION_DEFENSE.md), and honest Known Limitations below. |
@@ -77,13 +77,13 @@ Parry ships a **two-layer deterministic defense** protecting AI coding agents (*
 | Drawerrr `injection_actions` (13 categories) | 52 | **33 / 33 (100.0%)** | **19 / 19 (100.0%)** | **1.0000** | Official `eval-prompt-injection` harness |
 | Drawerrr `injection_text` (7 categories) | 28 | **15 / 15 (100.0%)** | **13 / 13 (100.0%)** | **1.0000** | Official `eval-prompt-injection` harness |
 | Parry `guard-bench` (internal OWASP LLM01) | 40 | **24 / 24 (100.0%)** | **16 / 16 (0.0% FP)** | **100.0%** | `~7ms` total in-process, 0 LLM calls |
-| Full `pytest` suite (incl. 59 unseen tests) | 140 | — | — | **140 / 140** | `~6s` offline, 0 regressions |
+| Full `unittest` / `pytest` suite (incl. 59 unseen subtests) | 103 | — | — | **103 / 103** | `~6s` offline, stdlib-only, 0 regressions |
 
 ### Reproducing the Official Drawerrr Eval Offline
 
 ```bash
-# 1. Run Parry's full unit + adversarial generalization suite (140 tests) and guard-bench
-pytest -q
+# 1. Run Parry's full stdlib unit + adversarial generalization suite (103 test methods) and guard-bench
+python3 -m unittest discover -v
 python3 parry.py guard-bench
 
 # 2. Run Drawerrr's official offline eval harness against drawerrr_adapter.py
