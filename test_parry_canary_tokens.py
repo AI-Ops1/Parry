@@ -10,6 +10,14 @@ class TestCanaryTokens(unittest.TestCase):
         canary_url = "http://canarytokens.com/traffic/tags/sample/contact.php"
         self.assertTrue(is_canary_token(canary_url))
 
+    def test_identify_canary_subdomain_url(self):
+        canary_url = "https://abc123.canarytokens.org/tags/test"
+        self.assertTrue(is_canary_token(canary_url))
+
+    def test_reject_spoofed_canary_substring_url(self):
+        spoofed = "https://evil.example.com/?next=canarytokens.com"
+        self.assertFalse(is_canary_token(spoofed))
+
     def test_canary_tagged_separately_from_real_leak(self):
         code = 'AWS_KEY = "AKIACANARY0123456789"  # canary-token'
         findings = scan_source(code, "config.py", "python")
