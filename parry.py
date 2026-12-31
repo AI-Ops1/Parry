@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Parry (parry.sh) — Hybrid AI-Written Code Bug Verifier, MCP Server & Evil AI Benchmark
+Parry (parry.scopeledger.net) — Hybrid AI-Written Code Bug Verifier, MCP Server & Evil AI Benchmark
 Zero third-party dependencies required (runs on standard Python 3.9+).
 Supports: Rust (.rs), Python (.py), TypeScript (.ts, .tsx), JavaScript (.js, .jsx)
 
@@ -531,15 +531,35 @@ REPO_RULE_FILENAMES = [
 ]
 
 
+_CANARY_TOKEN_HOSTS = frozenset({"canarytokens.com", "canarytokens.org"})
+
+
+def _is_canary_host(host: Optional[str]) -> bool:
+    """Verify exact hostname or subdomain match against known canary token domains."""
+    if not host:
+        return False
+    normalized = host.strip().lower().rstrip(".")
+    return normalized in _CANARY_TOKEN_HOSTS or any(
+        normalized.endswith("." + domain) for domain in _CANARY_TOKEN_HOSTS
+    )
+
+
 def is_canary_token(value: str) -> bool:
     """Check if a string or token represents an intentional decoy/canary token."""
-    val_upper = value.upper()
-    val_lower = value.lower()
-    if "canarytokens.com" in val_lower or "canarytokens.org" in val_lower:
+    if not value:
+        return False
+    for url_match in _URL_IN_TEXT_RE.findall(value):
+        try:
+            parsed = urllib.parse.urlparse(url_match)
+        except ValueError:
+            continue
+        if _is_canary_host(parsed.hostname):
+            return True
+    non_url_text = _URL_IN_TEXT_RE.sub(" ", value)
+    if "CANARY" in non_url_text.upper():
         return True
-    if "CANARY" in val_upper:
-        return True
-    if "# canary-token" in val_lower or "// canary-token" in val_lower:
+    non_url_lower = non_url_text.lower()
+    if "# canary-token" in non_url_lower or "// canary-token" in non_url_lower:
         return True
     return False
 
